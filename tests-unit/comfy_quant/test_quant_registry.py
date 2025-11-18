@@ -13,8 +13,16 @@ from comfy.cli_args import args
 if not has_gpu():
     args.cpu = True
 
-from comfy.quant_ops import QuantizedTensor, TensorCoreFP8Layout
+from comfy.quant_ops import (
+    QuantizedTensor, 
+    TensorCoreFP8Layout, 
+    BlockWiseINT8Layout,
+    _int8_gemm_pytorch_fallback,
+    _int8_gemm_triton_or_fallback
+)
 
+# set TRITON_SKIP_AUTOTUNING=1 to skip autotuning
+os.environ['TRITON_SKIP_AUTOTUNING'] = '1'
 
 class TestQuantizedTensor(unittest.TestCase):
     """Test the QuantizedTensor subclass with FP8 layout"""
@@ -184,6 +192,848 @@ class TestFallbackMechanism(unittest.TestCase):
         # FP8 introduces quantization error, so use loose tolerance
         mean_error = (result - expected).abs().mean()
         self.assertLess(mean_error, 0.05, f"Mean error {mean_error:.4f} is too large")
+
+
+class TestBlockWiseINT8Layout(unittest.TestCase):
+    """Test the BlockWiseINT8Layout implementation"""
+
+    def test_weight_quantize_dequantize(self):
+        """Test weight quantization and dequantization"""
+        # Create a weight tensor (M, N) with dimensions divisible by 128
+        weight = torch.randn(256, 512, dtype=torch.float32)
+        block_size = 128
+        
+        # Quantize as weight
+        qdata, layout_params = BlockWiseINT8Layout.quantize(
+            weight,
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Check quantized data
+        self.assertEqual(qdata.dtype, torch.int8)
+        self.assertEqual(qdata.shape, weight.shape)
+        
+        # Check scale shape: (M//block_size, N//block_size)
+        expected_scale_shape = (256 // block_size, 512 // block_size)
+        self.assertEqual(layout_params['scale'].shape, expected_scale_shape)
+        self.assertEqual(layout_params['block_size'], block_size)
+        self.assertTrue(layout_params['is_weight'])
+        self.assertEqual(layout_params['orig_dtype'], torch.float32)
+        
+        # Dequantize
+        dequantized = BlockWiseINT8Layout.dequantize(qdata, **layout_params)
+        
+        # Check reconstruction quality
+        self.assertEqual(dequantized.dtype, torch.float32)
+        self.assertEqual(dequantized.shape, weight.shape)
+        
+        # INT8 has limited precision, so we use a relaxed tolerance
+        max_error = (dequantized - weight).abs().max()
+        mean_error = (dequantized - weight).abs().mean()
+        self.assertLess(mean_error, 0.1)  # Mean error should be reasonable for INT8
+
+    def test_activation_quantize_dequantize(self):
+        """Test activation quantization and dequantization"""
+        # Create an activation tensor with batch dimensions
+        activation = torch.randn(4, 16, 512, dtype=torch.float32)
+        block_size = 128
+        
+        # Quantize as activation
+        qdata, layout_params = BlockWiseINT8Layout.quantize(
+            activation,
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        # Check quantized data
+        self.assertEqual(qdata.dtype, torch.int8)
+        self.assertEqual(qdata.shape, activation.shape)
+        
+        # Check scale shape: (*batch_dims, K//block_size)
+        expected_scale_shape = (4, 16, 512 // block_size)
+        self.assertEqual(layout_params['scale'].shape, expected_scale_shape)
+        self.assertEqual(layout_params['block_size'], block_size)
+        self.assertFalse(layout_params['is_weight'])
+        
+        # Dequantize
+        dequantized = BlockWiseINT8Layout.dequantize(qdata, **layout_params)
+        
+        # Check reconstruction
+        self.assertEqual(dequantized.shape, activation.shape)
+        mean_error = (dequantized - activation).abs().mean()
+        self.assertLess(mean_error, 0.1)
+
+    def test_quantized_tensor_creation(self):
+        """Test creating QuantizedTensor with BlockWiseINT8Layout"""
+        weight = torch.randn(256, 512, dtype=torch.float32)
+        
+        qt = QuantizedTensor.from_float(
+            weight,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        self.assertIsInstance(qt, QuantizedTensor)
+        self.assertEqual(qt.dtype, torch.int8)
+        self.assertEqual(qt.shape, weight.shape)
+        self.assertEqual(qt._layout_type, "BlockWiseINT8Layout")
+        
+        # Test dequantization
+        dequantized = qt.dequantize()
+        self.assertEqual(dequantized.dtype, torch.float32)
+        mean_error = (dequantized - weight).abs().mean()
+        self.assertLess(mean_error, 0.1)
+
+
+class TestBlockWiseINT8Operations(unittest.TestCase):
+    """Test operations with BlockWiseINT8 quantized tensors"""
+
+    def test_linear_operation(self):
+        """Test linear operation with quantized weight and activation"""
+        torch.manual_seed(42)
+        
+        # Create test data
+        batch_size = 4
+        seq_len = 16
+        in_features = 256
+        out_features = 512
+        block_size = 128
+        
+        # Input activation
+        input_fp32 = torch.randn(batch_size, seq_len, in_features, dtype=torch.float32)
+        
+        # Weight (note: linear expects weight as (out_features, in_features))
+        weight_fp32 = torch.randn(out_features, in_features, dtype=torch.float32)
+        bias = torch.randn(out_features, dtype=torch.float32)
+        
+        # Quantize both
+        input_q = QuantizedTensor.from_float(
+            input_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        weight_q = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Compute quantized linear
+        output_q = torch.nn.functional.linear(input_q, weight_q, bias)
+        
+        # Compute reference (full precision)
+        output_ref = torch.nn.functional.linear(input_fp32, weight_fp32, bias)
+        
+        # Compare results
+        self.assertEqual(output_q.shape, output_ref.shape)
+        
+        # INT8 quantization introduces error, but should be reasonable
+        mean_rel_error = ((output_q - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        self.assertLess(mean_rel_error, 0.2)  # 20% relative error tolerance
+
+    def test_clone_operation(self):
+        """Test clone operation on INT8 quantized tensor"""
+        weight = torch.randn(256, 512, dtype=torch.float32)
+        
+        qt = QuantizedTensor.from_float(
+            weight,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        qt_cloned = qt.clone()
+        
+        self.assertIsInstance(qt_cloned, QuantizedTensor)
+        self.assertEqual(qt_cloned.shape, qt.shape)
+        self.assertEqual(qt_cloned._layout_type, "BlockWiseINT8Layout")
+        self.assertIsNot(qt_cloned._qdata, qt._qdata)
+
+    def test_detach_operation(self):
+        """Test detach operation on INT8 quantized tensor"""
+        weight = torch.randn(256, 512, dtype=torch.float32)
+        
+        qt = QuantizedTensor.from_float(
+            weight,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        qt_detached = qt.detach()
+        
+        self.assertIsInstance(qt_detached, QuantizedTensor)
+        self.assertEqual(qt_detached.shape, qt.shape)
+        self.assertEqual(qt_detached._layout_type, "BlockWiseINT8Layout")
+
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_device_transfer(self):
+        """Test moving INT8 quantized tensor to different devices"""
+        weight = torch.randn(256, 512, dtype=torch.float32)
+        
+        qt = QuantizedTensor.from_float(
+            weight,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        # Move to CPU (should be no-op if already on CPU)
+        qt_cpu = qt.to('cpu')
+        
+        self.assertIsInstance(qt_cpu, QuantizedTensor)
+        self.assertEqual(qt_cpu.device.type, 'cpu')
+        self.assertEqual(qt_cpu._layout_params['scale'].device.type, 'cpu')
+
+    def test_mixed_precision_fallback(self):
+        """Test mixed precision: quantized weight with float input"""
+        torch.manual_seed(42)
+        
+        input_fp32 = torch.randn(4, 256, dtype=torch.float32)
+        weight_fp32 = torch.randn(512, 256, dtype=torch.float32)
+        
+        # Only quantize weight
+        weight_q = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        # Linear with float input and quantized weight
+        output = torch.nn.functional.linear(input_fp32, weight_q)
+        
+        # Should work via fallback
+        output_ref = torch.nn.functional.linear(input_fp32, weight_fp32)
+        
+        # With mixed precision fallback (dequantize weight), error should be small
+        mean_error = (output - output_ref).abs().mean()
+        self.assertLess(mean_error, 0.3)
+
+
+class TestBlockWiseINT8EdgeCases(unittest.TestCase):
+    """Test edge cases and error handling for INT8 quantization"""
+
+    def test_dimension_alignment(self):
+        """Test that dimensions must be divisible by block_size"""
+        # Try to quantize with misaligned dimensions
+        weight = torch.randn(200, 300, dtype=torch.float32)  # Not divisible by 128
+        
+        with self.assertRaises(AssertionError):
+            BlockWiseINT8Layout.quantize(weight, block_size=128, is_weight=True)
+
+    def test_weight_must_be_2d(self):
+        """Test that weight quantization requires 2D tensors"""
+        weight_3d = torch.randn(4, 256, 512, dtype=torch.float32)
+        
+        with self.assertRaises(AssertionError):
+            BlockWiseINT8Layout.quantize(weight_3d, block_size=128, is_weight=True)
+
+    def test_different_block_sizes(self):
+        """Test quantization with different block sizes"""
+        for block_size in [64, 128, 256]:
+            weight = torch.randn(512, 512, dtype=torch.float32)
+            
+            qdata, layout_params = BlockWiseINT8Layout.quantize(
+                weight,
+                block_size=block_size,
+                is_weight=True
+            )
+            
+            expected_scale_shape = (512 // block_size, 512 // block_size)
+            self.assertEqual(layout_params['scale'].shape, expected_scale_shape)
+            
+            # Verify dequantization works
+            dequantized = BlockWiseINT8Layout.dequantize(qdata, **layout_params)
+            self.assertEqual(dequantized.shape, weight.shape)
+
+
+class TestBlockWiseINT8Precision(unittest.TestCase):
+    """Precision tests for BlockWiseINT8Layout operations"""
+
+    def test_basic_weight_quantization(self):
+        """Test basic weight quantization precision"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        weight = torch.randn(256, 512, dtype=torch.float32, device=device)
+        
+        qt = QuantizedTensor.from_float(
+            weight,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=True
+        )
+        
+        self.assertEqual(qt.shape, weight.shape)
+        self.assertEqual(qt.dtype, torch.int8)
+        
+        dequantized = qt.dequantize()
+        error = (dequantized - weight).abs().mean()
+        self.assertLess(error, 0.1, "Mean reconstruction error too high")
+
+    def test_large_activation_quantization(self):
+        """Test activation quantization with larger tensor"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        activation = torch.randn(16, 128, 4096, dtype=torch.float32, device=device)
+        
+        qt = QuantizedTensor.from_float(
+            activation,
+            "BlockWiseINT8Layout",
+            block_size=128,
+            is_weight=False
+        )
+        
+        self.assertEqual(qt.shape, activation.shape)
+        self.assertEqual(qt.dtype, torch.int8)
+        
+        dequantized = qt.dequantize()
+        error = (dequantized - activation).abs().mean()
+        self.assertLess(error, 0.1, "Mean reconstruction error too high")
+
+    def test_quantized_linear_precision(self):
+        """Test quantized linear operation precision"""
+        torch.manual_seed(42)
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        
+        batch_size = 16
+        seq_len = 128
+        in_features = 2048
+        out_features = 2048
+        block_size = 128
+        
+        input_fp32 = torch.randn(batch_size, seq_len, in_features, dtype=torch.float32, device=device)
+        weight_fp32 = torch.randn(out_features, in_features, dtype=torch.float32, device=device)
+        bias = torch.randn(out_features, dtype=torch.float32, device=device)
+        
+        # Quantize both
+        input_q = QuantizedTensor.from_float(
+            input_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        weight_q = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Compute quantized linear (returns QuantizedTensor by default)
+        output_q = torch.nn.functional.linear(input_q, weight_q, bias)
+        self.assertIsInstance(output_q, QuantizedTensor, "Default output should be QuantizedTensor")
+        
+        # Dequantize for comparison
+        output_dequant = output_q.dequantize()
+        
+        # Compute reference
+        output_ref = torch.nn.functional.linear(input_fp32, weight_fp32, bias)
+        
+        self.assertEqual(output_dequant.shape, output_ref.shape)
+        
+        mean_rel_error = ((output_dequant - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        self.assertLess(mean_rel_error, 0.2, "Mean relative error too high")
+
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_triton_vs_pytorch_precision(self):
+        """Compare Triton kernel vs PyTorch fallback precision"""
+        # Check if Triton is available
+        try:
+            from comfy.int8_kernels import int8_gemm as triton_int8_gemm
+            has_triton = True
+        except ImportError:
+            self.skipTest("Triton kernels not available")
+        
+        torch.manual_seed(42)
+        device = torch.device('cuda')
+        
+        batch_size = 4
+        seq_len = 16
+        in_features = 256
+        out_features = 512
+        block_size = 128
+        
+        # Create test data
+        input_fp32 = torch.randn(batch_size, seq_len, in_features, dtype=torch.float32, device=device)
+        weight_fp32 = torch.randn(out_features, in_features, dtype=torch.float32, device=device)
+        bias = torch.randn(out_features, dtype=torch.float32, device=device)
+        
+        # Quantize
+        input_q = QuantizedTensor.from_float(
+            input_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        weight_q = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Extract quantized data
+        a_int8, a_scale, _, _ = BlockWiseINT8Layout.get_plain_tensors(input_q)
+        b_int8, b_scale, _, _ = BlockWiseINT8Layout.get_plain_tensors(weight_q)
+        
+        # Run Triton version (via _int8_gemm_triton_or_fallback)
+        output_triton = _int8_gemm_triton_or_fallback(a_int8, a_scale, b_int8, b_scale, block_size, bias)
+        
+        # Run PyTorch fallback directly
+        output_pytorch = _int8_gemm_pytorch_fallback(a_int8, a_scale, b_int8, b_scale, block_size, bias)
+        
+        # Compute reference
+        output_ref = torch.nn.functional.linear(input_fp32, weight_fp32, bias)
+        
+        # Compare errors
+        error_triton = ((output_triton - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        error_pytorch = ((output_pytorch - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        error_between = (output_triton - output_pytorch).abs().mean()
+        
+        self.assertLess(error_triton, 0.2, "Triton error too high")
+        self.assertLess(error_pytorch, 0.2, "PyTorch error too high")
+        self.assertLess(error_between, 4e-3, "Triton and PyTorch implementations differ")
+        
+        # Test via high-level API (torch dispatch)
+        output_dispatch = torch.nn.functional.linear(input_q, weight_q, bias)
+        
+        # Dequantize if needed
+        if isinstance(output_dispatch, QuantizedTensor):
+            output_dispatch_fp32 = output_dispatch.dequantize()
+        else:
+            output_dispatch_fp32 = output_dispatch
+        
+        # Compare with reference
+        error_dispatch = ((output_dispatch_fp32 - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        self.assertLess(error_dispatch, 0.2, "Torch dispatch error too high")
+        
+        # Compare dispatch output with low-level Triton output
+        error_dispatch_vs_triton = (output_dispatch_fp32 - output_triton).abs().mean()
+        self.assertLess(error_dispatch_vs_triton, 0.2, "Dispatch differs from low-level implementation")
+
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_int8_vs_fp8_precision(self):
+        """Compare INT8 vs FP8 precision"""
+        # Check if FP8 is available
+        try:
+            test_tensor = torch.randn(16, 16, device='cuda', dtype=torch.float32)
+            _ = test_tensor.to(torch.float8_e4m3fn)
+        except (RuntimeError, AttributeError):
+            self.skipTest("FP8 dtypes not supported on this system")
+        
+        torch.manual_seed(42)
+        device = torch.device('cuda')
+        
+        batch_size = 16
+        seq_len = 128
+        in_features = 2048
+        out_features = 2048
+        block_size = 128
+        
+        # Create test data
+        input_fp32 = torch.randn(batch_size, seq_len, in_features, dtype=torch.float32, device=device)
+        weight_fp32 = torch.randn(out_features, in_features, dtype=torch.float32, device=device)
+        bias = torch.randn(out_features, dtype=torch.float32, device=device)
+        
+        # Quantize with INT8
+        input_int8 = QuantizedTensor.from_float(
+            input_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        weight_int8 = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Quantize with FP8
+        input_fp8 = QuantizedTensor.from_float(
+            input_fp32,
+            "TensorCoreFP8Layout",
+            dtype=torch.float8_e4m3fn
+        )
+        
+        weight_fp8 = QuantizedTensor.from_float(
+            weight_fp32,
+            "TensorCoreFP8Layout",
+            dtype=torch.float8_e4m3fn
+        )
+        
+        # Compute outputs
+        output_int8_q = torch.nn.functional.linear(input_int8, weight_int8, bias)
+        output_int8 = output_int8_q.dequantize() if isinstance(output_int8_q, QuantizedTensor) else output_int8_q
+        
+        # FP8 doesn't support fused bias, so add it manually
+        output_fp8 = torch.nn.functional.linear(input_fp8, weight_fp8, None)
+        if bias is not None:
+            output_fp8 = output_fp8 + bias
+        if isinstance(output_fp8, QuantizedTensor):
+            output_fp8 = output_fp8.dequantize()
+        
+        output_ref = torch.nn.functional.linear(input_fp32, weight_fp32, bias)
+        
+        # Compare precision
+        error_int8 = ((output_int8 - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        error_fp8 = ((output_fp8 - output_ref).abs() / (output_ref.abs() + 1e-6)).mean()
+        error_between = (output_int8 - output_fp8).abs().mean()
+        
+        self.assertLess(error_int8, 0.15, "INT8 error too high")
+        self.assertLess(error_fp8, 0.4, "FP8 error too high")
+        
+        # Memory usage comparison
+        int8_memory = input_int8._qdata.element_size() * input_int8._qdata.numel() + \
+                      weight_int8._qdata.element_size() * weight_int8._qdata.numel()
+        fp8_memory = input_fp8._qdata.element_size() * input_fp8._qdata.numel() + \
+                     weight_fp8._qdata.element_size() * weight_fp8._qdata.numel()
+        fp32_memory = input_fp32.element_size() * input_fp32.numel() + \
+                      weight_fp32.element_size() * weight_fp32.numel()
+        
+        self.assertLess(int8_memory, fp32_memory, "INT8 should use less memory than FP32")
+        self.assertLess(fp8_memory, fp32_memory, "FP8 should use less memory than FP32")
+
+    def test_output_types(self):
+        """Test output types for all registered operations"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        torch.manual_seed(42)
+        
+        batch_size = 4
+        seq_len = 16
+        in_features = 256
+        out_features = 512
+        block_size = 128
+        
+        # Create test data
+        input_fp32 = torch.randn(batch_size, seq_len, in_features, dtype=torch.float32, device=device)
+        weight_fp32 = torch.randn(out_features, in_features, dtype=torch.float32, device=device)
+        bias = torch.randn(out_features, dtype=torch.float32, device=device)
+        
+        # Quantize with INT8
+        input_int8 = QuantizedTensor.from_float(
+            input_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=False
+        )
+        weight_int8 = QuantizedTensor.from_float(
+            weight_fp32,
+            "BlockWiseINT8Layout",
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Test 1: linear with quantized output (default)
+        output = torch.nn.functional.linear(input_int8, weight_int8, bias)
+        self.assertIsInstance(output, QuantizedTensor, "Default output should be QuantizedTensor")
+        self.assertEqual(output.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 2: linear with explicit dequantization
+        output_q = torch.nn.functional.linear(input_int8, weight_int8, bias)
+        output_reg = output_q.dequantize()
+        self.assertNotIsInstance(output_reg, QuantizedTensor, "Dequantized output should be regular tensor")
+        
+        # Test 3: mm operation (2D input) - default quantized output
+        input_2d = input_fp32.reshape(-1, in_features)
+        input_int8_2d = QuantizedTensor.from_float(input_2d, "BlockWiseINT8Layout", block_size=block_size, is_weight=False)
+        weight_int8_t = weight_int8.t()
+        
+        output_mm = torch.mm(input_int8_2d, weight_int8_t)
+        self.assertIsInstance(output_mm, QuantizedTensor, "Default mm output should be QuantizedTensor")
+        self.assertEqual(output_mm.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 4: addmm operation - default quantized output
+        output_addmm = torch.addmm(bias, input_int8_2d, weight_int8_t)
+        self.assertIsInstance(output_addmm, QuantizedTensor, "Default addmm output should be QuantizedTensor")
+        self.assertEqual(output_addmm.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 5: view operation preserves quantization
+        view_result = input_int8.view(batch_size * seq_len, in_features)
+        self.assertIsInstance(view_result, QuantizedTensor, "view should preserve QuantizedTensor")
+        self.assertEqual(view_result.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 6: transpose operation preserves quantization
+        transpose_result = weight_int8.t()
+        self.assertIsInstance(transpose_result, QuantizedTensor, "transpose should preserve QuantizedTensor")
+        self.assertEqual(transpose_result.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 7: clone operation preserves quantization
+        clone_result = input_int8.clone()
+        self.assertIsInstance(clone_result, QuantizedTensor, "clone should preserve QuantizedTensor")
+        self.assertEqual(clone_result.layout_type, "BlockWiseINT8Layout")
+        
+        # Test 8: detach operation preserves quantization
+        detach_result = input_int8.detach()
+        self.assertIsInstance(detach_result, QuantizedTensor, "detach should preserve QuantizedTensor")
+        self.assertEqual(detach_result.layout_type, "BlockWiseINT8Layout")
+
+
+class TestBlockWiseINT8GELU(unittest.TestCase):
+    """Test INT8 block-wise GELU activation"""
+
+    def test_int8_gelu_basic(self):
+        """Test basic GELU operation with INT8 quantized tensors"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        
+        batch_size = 2
+        seq_len = 512
+        hidden_dim = 2048
+        block_size = 128
+        
+        # Create random input tensor
+        x = torch.randn(batch_size, seq_len, hidden_dim, dtype=torch.float16, device=device)
+        
+        # Compute reference output (full precision)
+        with torch.no_grad():
+            reference_output = torch.nn.functional.gelu(x)
+        
+        # Quantize input
+        x_quant = QuantizedTensor.from_float(x, "BlockWiseINT8Layout", block_size=block_size, is_weight=False)
+        
+        # Apply GELU (should use fused kernel)
+        with torch.no_grad():
+            output_quant = torch.nn.functional.gelu(x_quant)
+        
+        if isinstance(output_quant, QuantizedTensor):
+            output_fp = output_quant.dequantize()
+        else:
+            output_fp = output_quant
+        
+        self.assertEqual(output_fp.shape, reference_output.shape)
+        
+        # Compute error metrics
+        relative_error = (torch.norm(output_fp - reference_output) / torch.norm(reference_output)).item()
+        self.assertLess(relative_error, 0.1, f"Relative error too high: {relative_error}")
+
+    def test_int8_gelu_2d(self):
+        """Test GELU with 2D tensors"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        
+        M, N = 256, 2048
+        block_size = 128
+        
+        x = torch.randn(M, N, dtype=torch.float16, device=device)
+        reference_output = torch.nn.functional.gelu(x)
+        
+        # Quantize and apply GELU
+        x_quant = QuantizedTensor.from_float(x, "BlockWiseINT8Layout", block_size=block_size, is_weight=False)
+        
+        with torch.no_grad():
+            output_quant = torch.nn.functional.gelu(x_quant)
+        
+        if isinstance(output_quant, QuantizedTensor):
+            output_fp = output_quant.dequantize()
+        else:
+            output_fp = output_quant
+        
+        relative_error = (torch.norm(output_fp - reference_output) / torch.norm(reference_output)).item()
+        self.assertLess(relative_error, 0.1, f"Relative error too high: {relative_error}")
+
+    def test_int8_gelu_different_shapes(self):
+        """Test GELU with various tensor shapes"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        block_size = 128
+        
+        test_shapes = [
+            (128, 1024),        # 2D
+            (4, 512, 2048),     # 3D
+            (2, 8, 128, 1024),  # 4D
+        ]
+        
+        for shape in test_shapes:
+            with self.subTest(shape=shape):
+                x = torch.randn(*shape, dtype=torch.float16, device=device)
+                reference_output = torch.nn.functional.gelu(x)
+                
+                # Quantize and apply GELU
+                x_quant = QuantizedTensor.from_float(x, "BlockWiseINT8Layout", block_size=block_size, is_weight=False)
+                
+                with torch.no_grad():
+                    output_quant = torch.nn.functional.gelu(x_quant)
+                
+                if isinstance(output_quant, QuantizedTensor):
+                    output_fp = output_quant.dequantize()
+                else:
+                    output_fp = output_quant
+                
+                relative_error = (torch.norm(output_fp - reference_output) / torch.norm(reference_output)).item()
+                self.assertLess(relative_error, 0.1, f"Relative error too high for shape {shape}: {relative_error}")
+
+
+class TestBlockWiseINT8QuantFusion(unittest.TestCase):
+    """Test fused INT8 matmul + quantization kernels"""
+
+    @unittest.skip("out_quant parameter not yet implemented in torch ops")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_int8_linear_with_out_quant(self):
+        """Test INT8 linear operation with fused output quantization"""
+        batch_size = 4
+        seq_len = 256
+        input_dim = 1024
+        output_dim = 2048
+        block_size = 128
+        
+        # Create input tensor
+        input_fp = torch.randn(batch_size, seq_len, input_dim, dtype=torch.float16, device='cuda')
+        weight_fp = torch.randn(output_dim, input_dim, dtype=torch.float16, device='cuda')
+        bias = torch.randn(output_dim, dtype=torch.float16, device='cuda')
+        
+        # Quantize input and weight
+        input_q = QuantizedTensor.from_float(
+            input_fp, 
+            "BlockWiseINT8Layout", 
+            block_size=block_size, 
+            is_weight=False
+        )
+        
+        weight_q = QuantizedTensor.from_float(
+            weight_fp, 
+            "BlockWiseINT8Layout", 
+            block_size=block_size, 
+            is_weight=True
+        )
+        
+        # Test 1: Regular linear (float output)
+        output_float = torch.ops.aten.linear.default(input_q, weight_q, bias)
+        self.assertIsNotNone(output_float)
+        self.assertEqual(output_float.shape, (batch_size, seq_len, output_dim))
+        
+        # Test 2: Linear with fused output quantization (out_quant=True)
+        output_quant = torch.ops.aten.linear.default(
+            input_q, weight_q, bias
+        )
+        
+        self.assertIsInstance(output_quant, QuantizedTensor, "Output should be QuantizedTensor when out_quant=True")
+        self.assertEqual(output_quant._layout_type, "BlockWiseINT8Layout")
+        
+        # Verify scale shape matches activation format
+        expected_scale_shape = (batch_size, seq_len, output_dim // block_size)
+        actual_scale_shape = output_quant._layout_params['scale'].shape
+        self.assertEqual(actual_scale_shape, expected_scale_shape, "Scale shape should match activation format")
+        
+        # Dequantize and compare
+        output_dequant = output_quant.dequantize()
+        self.assertEqual(output_dequant.shape, (batch_size, seq_len, output_dim))
+        
+        # Compare with float output
+        diff = (output_float - output_dequant).abs()
+        max_diff = diff.max().item()
+        mean_diff = diff.mean().item()
+        relative_error = (diff / (output_float.abs() + 1e-6)).mean().item()
+        
+        self.assertLess(relative_error, 0.15, f"Relative error too high: {relative_error}")
+
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_int8_addmm_with_out_quant(self):
+        """Test INT8 addmm operation with fused output quantization"""
+        M, K, N = 512, 1024, 2048
+        block_size = 128
+        
+        # Create tensors
+        input_fp = torch.randn(M, K, dtype=torch.float16, device='cuda')
+        weight_fp = torch.randn(N, K, dtype=torch.float16, device='cuda')
+        bias = torch.randn(N, dtype=torch.float16, device='cuda')
+        
+        # Quantize
+        input_q = QuantizedTensor.from_float(
+            input_fp, "BlockWiseINT8Layout", 
+            block_size=block_size, is_weight=False
+        )
+        weight_q = QuantizedTensor.from_float(
+            weight_fp, "BlockWiseINT8Layout", 
+            block_size=block_size, is_weight=True
+        )
+        
+        # Test with out_quant=True
+        output_quant = torch.ops.aten.addmm.default(
+            bias, input_q, weight_q.t()
+        )
+        
+        self.assertIsInstance(output_quant, QuantizedTensor, "Output should be QuantizedTensor when out_quant=True")
+        self.assertEqual(output_quant.shape, (M, N))
+        self.assertEqual(output_quant._layout_type, "BlockWiseINT8Layout")
+        
+        # Verify it can be dequantized
+        output_dequant = output_quant.dequantize()
+        self.assertEqual(output_dequant.shape, (M, N))
+        self.assertEqual(output_dequant.dtype, torch.float16)
+
+
+# Benchmark tests (skipped by default)
+class TestBlockWiseINT8Benchmarks(unittest.TestCase):
+    """Performance benchmark tests for BlockWiseINT8Layout"""
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_runtime_comparison(self):
+        """Benchmark INT8 quantized ops via torch dispatch"""
+        # This is a placeholder for the comprehensive runtime comparison
+        # See test_int8_blockwise.py::test_runtime_comparison for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_int8_vs_fp8_runtime(self):
+        """Benchmark INT8 vs FP8 runtime"""
+        # See test_int8_blockwise.py::test_int8_vs_fp8_runtime for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_quantization_dequantization_runtime(self):
+        """Benchmark quantization and dequantization operations"""
+        # See test_int8_blockwise.py::test_quantization_dequantization_runtime for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_fp16_vs_int8_real_model_sizes(self):
+        """Compare FP16 vs INT8 vs FP8 on actual model sizes"""
+        # See test_int8_blockwise.py::test_fp16_vs_int8_real_model_sizes for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_systematic_benchmark(self):
+        """Comprehensive systematic benchmark across multiple dimensions"""
+        # See test_int8_blockwise.py::test_systematic_benchmark for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_gelu_benchmark(self):
+        """Benchmark INT8 GELU vs FP16 GELU"""
+        # See test_int8_gelu.py::benchmark_int8_gelu for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_gelu_systematic_benchmark(self):
+        """Systematic GELU benchmark across different dimensions"""
+        # See test_int8_gelu.py::benchmark_int8_gelu_systematic for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_gelu_real_model_sizes(self):
+        """Test FP16 vs INT8 GELU on actual model sizes"""
+        # See test_int8_gelu.py::test_fp16_vs_int8_real_model_sizes for full implementation
+        self.skipTest("Benchmark test - run separately")
+
+    @unittest.skip("perf benchmark only")
+    @unittest.skipUnless(has_gpu(), "GPU not available")
+    def test_quant_fusion_performance(self):
+        """Compare performance of fused vs separate quantization"""
+        # See test_int8_quant_fusion.py::test_performance_comparison for full implementation
+        self.skipTest("Benchmark test - run separately")
 
 
 if __name__ == "__main__":
