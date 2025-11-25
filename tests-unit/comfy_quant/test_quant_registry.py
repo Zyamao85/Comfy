@@ -673,7 +673,7 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
                        f"Triton and PyTorch INT8 GEMM differ too much: mean={mean_abs_diff:.6f}, max={max_abs_diff:.6f}")
 
     def test_triton_linear_from_raw_int8_and_scales(self):
-        """Test INT8 GEMM from manually created int8 data and scales"""
+        """Test INT8 GEMM from manually created int8 data and scales - compare 3 methods"""
         device = torch.device('cuda' if has_gpu() else 'cpu')
         torch.manual_seed(123)
         
@@ -716,30 +716,54 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         # Bias
         bias = torch.randn(out_features, dtype=torch.float32, device=device)
         
-        # Call INT8 GEMM via Triton/fallback
+        # Method 1: Call INT8 GEMM via Triton/fallback
         output_triton = _int8_gemm_triton_or_fallback(
             input_int8, input_scale, weight_int8, weight_scale, block_size, bias=bias, out_quant=False
         )
         
-        # Call PyTorch INT8 GEMM fallback directly
+        # Method 2: Call PyTorch INT8 GEMM fallback directly
         output_pytorch = _int8_gemm_pytorch_fallback(
             input_int8, input_scale, weight_int8, weight_scale, block_size, bias=bias
         )
         
-        # Compare: both use same int8 inputs, should match very closely
-        self.assertEqual(output_triton.shape, output_pytorch.shape)
+        # Method 3: Dequantize and use standard torch.nn.functional.linear
+        input_dequant = input_q.dequantize()
+        weight_dequant = weight_q.dequantize()
+        output_dequant = torch.nn.functional.linear(input_dequant, weight_dequant, bias)
         
-        # Convert both to float32 for fair comparison (Triton outputs float16, PyTorch outputs float32)
+        # Convert all to float32 for fair comparison
         output_triton_fp32 = output_triton.to(torch.float32)
         output_pytorch_fp32 = output_pytorch.to(torch.float32)
+        output_dequant_fp32 = output_dequant.to(torch.float32)
         
-        abs_diff = (output_triton_fp32 - output_pytorch_fp32).abs()
-        mean_abs_diff = abs_diff.mean().item()
-        max_abs_diff = abs_diff.max().item()
+        # Compare Method 1 vs Method 2: Triton vs PyTorch INT8 GEMM
+        self.assertEqual(output_triton.shape, output_pytorch.shape)
+        abs_diff_12 = (output_triton_fp32 - output_pytorch_fp32).abs()
+        mean_abs_diff_12 = abs_diff_12.mean().item()
+        max_abs_diff_12 = abs_diff_12.max().item()
         
         # Same int8 data → both INT8 GEMMs should produce nearly identical results
-        self.assertLess(mean_abs_diff, 1e-3, 
-                       f"Triton and PyTorch INT8 GEMM differ: mean={mean_abs_diff:.6f}, max={max_abs_diff:.6f}")
+        self.assertLess(mean_abs_diff_12, 1e-3, 
+                       f"Triton and PyTorch INT8 GEMM differ: mean={mean_abs_diff_12:.6f}, max={max_abs_diff_12:.6f}")
+        
+        # Compare Method 1 vs Method 3: Triton INT8 GEMM vs Dequant+Float Linear
+        self.assertEqual(output_triton.shape, output_dequant.shape)
+        abs_diff_13 = (output_triton_fp32 - output_dequant_fp32).abs()
+        mean_abs_diff_13 = abs_diff_13.mean().item()
+        max_abs_diff_13 = abs_diff_13.max().item()
+        
+        # INT8 GEMM should match dequant+float linear (both compute the same thing)
+        self.assertLess(mean_abs_diff_13, 1e-3,
+                       f"Triton INT8 GEMM and dequant+float differ: mean={mean_abs_diff_13:.6f}, max={max_abs_diff_13:.6f}")
+        
+        # Compare Method 2 vs Method 3: PyTorch INT8 GEMM vs Dequant+Float Linear
+        abs_diff_23 = (output_pytorch_fp32 - output_dequant_fp32).abs()
+        mean_abs_diff_23 = abs_diff_23.mean().item()
+        max_abs_diff_23 = abs_diff_23.max().item()
+        
+        # PyTorch INT8 GEMM should also match dequant+float linear
+        self.assertLess(mean_abs_diff_23, 1e-3,
+                       f"PyTorch INT8 GEMM and dequant+float differ: mean={mean_abs_diff_23:.6f}, max={max_abs_diff_23:.6f}")
 
     @unittest.skipUnless(has_gpu(), "GPU not available")
     def test_triton_vs_pytorch_linear_implementation(self):
