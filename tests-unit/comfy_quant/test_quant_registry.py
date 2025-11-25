@@ -456,6 +456,161 @@ class TestBlockWiseINT8EdgeCases(unittest.TestCase):
 class TestBlockWiseINT8Precision(unittest.TestCase):
     """Precision tests for BlockWiseINT8Layout operations"""
 
+    def test_weight_quantization_matches_manual_calculation(self):
+        """Test that weight quantization matches manual PyTorch calculation"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        torch.manual_seed(42)
+        
+        M, N = 256, 512
+        block_size = 128
+        weight = torch.randn(M, N, dtype=torch.float32, device=device)
+        
+        # Manual PyTorch calculation for weight quantization
+        # Weight shape: (M, N), blocks: (M//block_size, N//block_size)
+        weight_reshaped = weight.reshape(M // block_size, block_size, N // block_size, block_size)
+        weight_blocks = weight_reshaped.permute(0, 2, 1, 3)  # (M//bs, N//bs, bs, bs)
+        
+        # Calculate scale per block: max absolute value
+        scale_manual = weight_blocks.abs().amax(dim=(2, 3), keepdim=False)  # (M//bs, N//bs)
+        scale_manual = torch.clamp(scale_manual, min=1e-6)
+        
+        # Quantize: scale and clamp to int8 range
+        weight_blocks_scaled = weight_blocks / scale_manual.unsqueeze(-1).unsqueeze(-1)
+        int8_manual = torch.clamp(torch.round(weight_blocks_scaled * 127.0), -128, 127).to(torch.int8)
+        int8_manual = int8_manual.permute(0, 2, 1, 3).reshape(M, N)
+        
+        # Use BlockWiseINT8Layout.quantize
+        qdata, layout_params = BlockWiseINT8Layout.quantize(
+            weight,
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Compare int8 values
+        self.assertEqual(qdata.shape, int8_manual.shape)
+        self.assertEqual(qdata.dtype, torch.int8)
+        matches = (qdata == int8_manual).float().mean().item()
+        self.assertGreater(matches, 0.95, f"Only {matches*100:.2f}% of int8 values match")
+        
+        # Compare scales
+        self.assertEqual(layout_params['scale'].shape, scale_manual.shape)
+        scale_diff = (layout_params['scale'] - scale_manual).abs().mean().item()
+        scale_rel_diff = (scale_diff / (scale_manual.abs().mean().item() + 1e-8))
+        self.assertLess(scale_rel_diff, 0.01, f"Scale relative difference too high: {scale_rel_diff}")
+
+    def test_activation_quantization_matches_manual_calculation(self):
+        """Test that activation quantization matches manual PyTorch calculation"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        torch.manual_seed(42)
+        
+        batch_size = 4
+        seq_len = 16
+        K = 512
+        block_size = 128
+        activation = torch.randn(batch_size, seq_len, K, dtype=torch.float32, device=device)
+        
+        # Manual PyTorch calculation for activation quantization
+        # Activation shape: (*batch_dims, K), scale shape: (*batch_dims, K//block_size)
+        orig_shape = activation.shape
+        batch_dims = orig_shape[:-1]
+        
+        # Reshape to expose blocks in last dimension
+        activation_reshaped = activation.reshape(*batch_dims, K // block_size, block_size)
+        
+        # Calculate scale per block (last dim)
+        scale_manual = activation_reshaped.abs().amax(dim=-1, keepdim=False)  # (*batch_dims, K//block_size)
+        scale_manual = torch.clamp(scale_manual, min=1e-6)
+        
+        # Quantize
+        activation_scaled = activation_reshaped / scale_manual.unsqueeze(-1)
+        int8_manual = torch.clamp(torch.round(activation_scaled * 127.0), -128, 127).to(torch.int8)
+        int8_manual = int8_manual.reshape(orig_shape)
+        
+        # Use BlockWiseINT8Layout.quantize
+        qdata, layout_params = BlockWiseINT8Layout.quantize(
+            activation,
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        # Compare int8 values
+        self.assertEqual(qdata.shape, int8_manual.shape)
+        self.assertEqual(qdata.dtype, torch.int8)
+        matches = (qdata == int8_manual).float().mean().item()
+        self.assertGreater(matches, 0.95, f"Only {matches*100:.2f}% of int8 values match")
+        
+        # Compare scales
+        self.assertEqual(layout_params['scale'].shape, scale_manual.shape)
+        scale_diff = (layout_params['scale'] - scale_manual).abs().mean().item()
+        scale_rel_diff = (scale_diff / (scale_manual.abs().mean().item() + 1e-8))
+        self.assertLess(scale_rel_diff, 0.01, f"Scale relative difference too high: {scale_rel_diff}")
+
+    def test_dequantization_matches_manual_calculation(self):
+        """Test that dequantization matches manual PyTorch calculation"""
+        device = torch.device('cuda' if has_gpu() else 'cpu')
+        torch.manual_seed(42)
+        
+        # Test weight dequantization
+        M, N = 256, 512
+        block_size = 128
+        weight = torch.randn(M, N, dtype=torch.float32, device=device)
+        
+        # Quantize
+        qdata, layout_params = BlockWiseINT8Layout.quantize(
+            weight,
+            block_size=block_size,
+            is_weight=True
+        )
+        
+        # Manual dequantization for weight
+        scale = layout_params['scale']  # (M//bs, N//bs)
+        int8_data = qdata  # (M, N)
+        
+        # Reshape to blocks
+        int8_reshaped = int8_data.reshape(M // block_size, block_size, N // block_size, block_size)
+        int8_blocks = int8_reshaped.permute(0, 2, 1, 3)  # (M//bs, N//bs, bs, bs)
+        
+        # Dequantize
+        fp_blocks = int8_blocks.to(torch.float32) / 127.0
+        fp_blocks = fp_blocks * scale.unsqueeze(-1).unsqueeze(-1)
+        dequant_manual = fp_blocks.permute(0, 2, 1, 3).reshape(M, N)
+        
+        # Use BlockWiseINT8Layout.dequantize
+        dequant_layout = BlockWiseINT8Layout.dequantize(qdata, **layout_params)
+        
+        # Compare
+        diff = (dequant_layout - dequant_manual).abs().max().item()
+        self.assertLess(diff, 1e-5, f"Dequantization differs by {diff}")
+        
+        # Test activation dequantization
+        batch_size = 4
+        seq_len = 16
+        K = 512
+        activation = torch.randn(batch_size, seq_len, K, dtype=torch.float32, device=device)
+        
+        qdata_act, layout_params_act = BlockWiseINT8Layout.quantize(
+            activation,
+            block_size=block_size,
+            is_weight=False
+        )
+        
+        # Manual dequantization for activation
+        scale_act = layout_params_act['scale']  # (batch_size, seq_len, K//bs)
+        int8_data_act = qdata_act  # (batch_size, seq_len, K)
+        
+        # Reshape
+        int8_reshaped_act = int8_data_act.reshape(batch_size, seq_len, K // block_size, block_size)
+        fp_blocks_act = int8_reshaped_act.to(torch.float32) / 127.0
+        fp_blocks_act = fp_blocks_act * scale_act.unsqueeze(-1)
+        dequant_manual_act = fp_blocks_act.reshape(batch_size, seq_len, K)
+        
+        # Use BlockWiseINT8Layout.dequantize
+        dequant_layout_act = BlockWiseINT8Layout.dequantize(qdata_act, **layout_params_act)
+        
+        # Compare
+        diff_act = (dequant_layout_act - dequant_manual_act).abs().max().item()
+        self.assertLess(diff_act, 1e-5, f"Activation dequantization differs by {diff_act}")
+
     def test_basic_weight_quantization(self):
         """Test basic weight quantization precision"""
         device = torch.device('cuda' if has_gpu() else 'cpu')
