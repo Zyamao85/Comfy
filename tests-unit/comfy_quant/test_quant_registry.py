@@ -668,9 +668,13 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         mean_abs_diff = abs_diff.mean().item()
         max_abs_diff = abs_diff.max().item()
         
+        # Use relative error to account for float16 precision limits
+        rel_diff = abs_diff / (output_pytorch_fp32.abs() + 1e-6)
+        mean_rel_diff = rel_diff.mean().item()
+        
         # Since both compute the same INT8 GEMM from same inputs, differences should be tiny
-        self.assertLess(mean_abs_diff, 1e-3, 
-                       f"Triton and PyTorch INT8 GEMM differ too much: mean={mean_abs_diff:.6f}, max={max_abs_diff:.6f}")
+        self.assertLess(mean_rel_diff, 1e-3, 
+                       f"Triton and PyTorch INT8 GEMM differ too much: mean_rel={mean_rel_diff:.6f}, mean_abs={mean_abs_diff:.6f}, max={max_abs_diff:.6f}")
 
     def test_triton_linear_from_raw_int8_and_scales(self):
         """Test INT8 GEMM from manually created int8 data and scales - compare 3 methods"""
@@ -744,9 +748,14 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         mean_abs_diff_12 = abs_diff_12.mean().item()
         max_abs_diff_12 = abs_diff_12.max().item()
         
+        # Use relative error since Triton outputs float16 which has limited precision for large values
+        rel_diff_12 = abs_diff_12 / (output_pytorch_fp32.abs() + 1e-6)
+        mean_rel_diff_12 = rel_diff_12.mean().item()
+        
         # Same int8 data → both INT8 GEMMs should produce nearly identical results
-        self.assertLess(mean_abs_diff_12, 1e-3, 
-                       f"Triton and PyTorch INT8 GEMM differ: mean={mean_abs_diff_12:.6f}, max={max_abs_diff_12:.6f}")
+        # Use 0.1% relative error tolerance to account for float16 precision limits
+        self.assertLess(mean_rel_diff_12, 1e-3, 
+                       f"Triton and PyTorch INT8 GEMM differ: mean_rel={mean_rel_diff_12:.6f}, mean_abs={mean_abs_diff_12:.6f}, max_abs={max_abs_diff_12:.6f}")
         
         # Compare Method 1 vs Method 3: Triton INT8 GEMM vs Dequant+Float Linear
         self.assertEqual(output_triton.shape, output_dequant.shape)
@@ -754,18 +763,26 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         mean_abs_diff_13 = abs_diff_13.mean().item()
         max_abs_diff_13 = abs_diff_13.max().item()
         
+        # Use relative error for float16 precision limits
+        rel_diff_13 = abs_diff_13 / (output_dequant_fp32.abs() + 1e-6)
+        mean_rel_diff_13 = rel_diff_13.mean().item()
+        
         # INT8 GEMM should match dequant+float linear (both compute the same thing)
-        self.assertLess(mean_abs_diff_13, 1e-3,
-                       f"Triton INT8 GEMM and dequant+float differ: mean={mean_abs_diff_13:.6f}, max={max_abs_diff_13:.6f}")
+        self.assertLess(mean_rel_diff_13, 1e-3,
+                       f"Triton INT8 GEMM and dequant+float differ: mean_rel={mean_rel_diff_13:.6f}, mean_abs={mean_abs_diff_13:.6f}, max_abs={max_abs_diff_13:.6f}")
         
         # Compare Method 2 vs Method 3: PyTorch INT8 GEMM vs Dequant+Float Linear
         abs_diff_23 = (output_pytorch_fp32 - output_dequant_fp32).abs()
         mean_abs_diff_23 = abs_diff_23.mean().item()
         max_abs_diff_23 = abs_diff_23.max().item()
         
+        # Use relative error
+        rel_diff_23 = abs_diff_23 / (output_dequant_fp32.abs() + 1e-6)
+        mean_rel_diff_23 = rel_diff_23.mean().item()
+        
         # PyTorch INT8 GEMM should also match dequant+float linear
-        self.assertLess(mean_abs_diff_23, 1e-3,
-                       f"PyTorch INT8 GEMM and dequant+float differ: mean={mean_abs_diff_23:.6f}, max={max_abs_diff_23:.6f}")
+        self.assertLess(mean_rel_diff_23, 1e-3,
+                       f"PyTorch INT8 GEMM and dequant+float differ: mean_rel={mean_rel_diff_23:.6f}, mean_abs={mean_abs_diff_23:.6f}, max_abs={max_abs_diff_23:.6f}")
 
     @unittest.skipUnless(has_gpu(), "GPU not available")
     def test_triton_vs_pytorch_linear_implementation(self):
@@ -870,12 +887,14 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         output_triton_fp32 = output_triton.to(torch.float32)
         output_pytorch_fp32 = output_pytorch.to(torch.float32)
         
-        # Compare
+        # Compare using relative error
         abs_diff = (output_triton_fp32 - output_pytorch_fp32).abs()
         mean_abs_diff = abs_diff.mean().item()
+        rel_diff = abs_diff / (output_pytorch_fp32.abs() + 1e-6)
+        mean_rel_diff = rel_diff.mean().item()
         
-        self.assertLess(mean_abs_diff, 1e-3,
-                       f"Triton and PyTorch INT8 GEMM differ: {mean_abs_diff:.6f}")
+        self.assertLess(mean_rel_diff, 1e-3,
+                       f"Triton and PyTorch INT8 GEMM differ: mean_rel={mean_rel_diff:.6f}, mean_abs={mean_abs_diff:.6f}")
 
     def test_end_to_end_quantization_accuracy(self):
         """Test end-to-end: quantize → INT8 GEMM → output accuracy vs float baseline"""
