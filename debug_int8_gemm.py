@@ -69,7 +69,7 @@ def test_simple_case():
 
 
 def test_scale_loading():
-    """Test to see which scales are being used"""
+    """Test to see which scales are being used - WITH BIAS"""
     device = torch.device('cuda')
     block_size = 128
     
@@ -90,42 +90,46 @@ def test_scale_loading():
         [0.30, 0.40],  # N-block 1: K-block 0=0.30, K-block 1=0.40
     ], dtype=torch.float32, device=device)
     
+    # Add bias (small constant to not interfere with scale detection)
+    bias = torch.ones(N, dtype=torch.float32, device=device) * 0.1
+    
     print("=" * 80)
-    print("SCALE LOADING TEST: unique scales to trace usage")
+    print("SCALE LOADING TEST: unique scales to trace usage (WITH BIAS)")
     print("=" * 80)
     print(f"Input scales shape: {input_scale.shape}")
     print(f"  Values: [0.01, 0.02] for K-blocks [0, 1]")
     print(f"\nWeight scales shape: {weight_scale.shape}")
     print(f"  N-block 0: K-blocks [0.10, 0.20]")
     print(f"  N-block 1: K-blocks [0.30, 0.40]")
+    print(f"\nBias: constant 0.1 for all outputs")
     print()
     print("For output[i, j], we should get:")
-    print("  j in [0:128] (N-block 0): sum of [block0: 128*1*0.01*1*0.10, block1: 128*1*0.02*1*0.20]")
-    print("                           = 128*0.001 + 128*0.004 = 0.128 + 0.512 = 0.640")
-    print("  j in [128:256] (N-block 1): sum of [block0: 128*1*0.01*1*0.30, block1: 128*1*0.02*1*0.40]")
-    print("                             = 128*0.003 + 128*0.008 = 0.384 + 1.024 = 1.408")
+    print("  j in [0:128] (N-block 0): sum of [block0: 128*1*0.01*1*0.10, block1: 128*1*0.02*1*0.20] + bias")
+    print("                           = 128*0.001 + 128*0.004 + 0.1 = 0.128 + 0.512 + 0.1 = 0.740")
+    print("  j in [128:256] (N-block 1): sum of [block0: 128*1*0.01*1*0.30, block1: 128*1*0.02*1*0.40] + bias")
+    print("                             = 128*0.003 + 128*0.008 + 0.1 = 0.384 + 1.024 + 0.1 = 1.508")
     print()
     
     # PyTorch reference
     output_pytorch = _int8_gemm_pytorch_fallback(
-        input_int8, input_scale, weight_int8, weight_scale, block_size, bias=None
+        input_int8, input_scale, weight_int8, weight_scale, block_size, bias=bias
     )
     
-    print("PyTorch output:")
-    print(f"  output[0, 0] (N-block 0): {output_pytorch[0, 0].item():.6f} (expected: 0.640)")
-    print(f"  output[0, 128] (N-block 1): {output_pytorch[0, 128].item():.6f} (expected: 1.408)")
+    print("PyTorch output (with bias):")
+    print(f"  output[0, 0] (N-block 0): {output_pytorch[0, 0].item():.6f} (expected: 0.740)")
+    print(f"  output[0, 128] (N-block 1): {output_pytorch[0, 128].item():.6f} (expected: 1.508)")
     print(f"  Mean of N-block 0: {output_pytorch[0, :128].mean().item():.6f}")
     print(f"  Mean of N-block 1: {output_pytorch[0, 128:].mean().item():.6f}")
     
     # Triton
     try:
         output_triton = _int8_gemm_triton_or_fallback(
-            input_int8, input_scale, weight_int8, weight_scale, block_size, bias=None, out_quant=False
+            input_int8, input_scale, weight_int8, weight_scale, block_size, bias=bias, out_quant=False
         )
         
-        print("\nTriton output:")
-        print(f"  output[0, 0] (N-block 0): {output_triton[0, 0].item():.6f} (expected: 0.640)")
-        print(f"  output[0, 128] (N-block 1): {output_triton[0, 128].item():.6f} (expected: 1.408)")
+        print("\nTriton output (with bias):")
+        print(f"  output[0, 0] (N-block 0): {output_triton[0, 0].item():.6f} (expected: 0.740)")
+        print(f"  output[0, 128] (N-block 1): {output_triton[0, 128].item():.6f} (expected: 1.508)")
         print(f"  Mean of N-block 0: {output_triton[0, :128].mean().item():.6f}")
         print(f"  Mean of N-block 1: {output_triton[0, 128:].mean().item():.6f}")
         
