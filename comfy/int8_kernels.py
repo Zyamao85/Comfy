@@ -560,6 +560,9 @@ def int8_addmm(
     # b has shape [N, K], extract N from first dimension
     N = b.shape[0]
     
+    # DEBUG: Print shapes to verify
+    print(f"[DEBUG int8_addmm] a.shape={a.shape}, a_s.shape={a_s.shape}, b.shape={b.shape}, b_s.shape={b_s.shape}, M={M}, N={N}, K={K}")
+    
     # Validate shapes
     assert b.size(1) == K, f"Shape mismatch: b.shape={b.shape}, expected [..., {K}]"
     
