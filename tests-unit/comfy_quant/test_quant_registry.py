@@ -675,6 +675,8 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
     def test_triton_linear_from_raw_int8_and_scales(self):
         """Test INT8 GEMM from manually created int8 data and scales - compare 3 methods"""
         device = torch.device('cuda' if has_gpu() else 'cpu')
+        if not has_gpu():
+            self.skipTest("This test requires GPU (Triton kernels)")
         torch.manual_seed(123)
         
         batch_size = 2

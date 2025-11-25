@@ -347,7 +347,10 @@ def int8_gemm_kernel(
     a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
     b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
     a_s_ptrs = a_s_ptr + offs_m * k
-    b_s_ptrs = b_s_ptr + (offs_n // BLOCK_SIZE_K) * k
+    
+    # Weight scale indexing: b_s has shape (N//BLOCK_SIZE_K, K//BLOCK_SIZE_K)
+    # For this N tile (pid_n), we need scales[pid_n, :] across K iterations
+    b_s_base = b_s_ptr + pid_n * k
 
     # Create accumulators outside the loop for better performance
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -357,15 +360,15 @@ def int8_gemm_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - i * BLOCK_SIZE_K, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - i * BLOCK_SIZE_K, other=0)
         a_s = tl.load(a_s_ptrs)
-        b_s = tl.load(b_s_ptrs)
+        # Load single scalar weight scale for this (N block, K block) pair
+        b_s = tl.load(b_s_base + i)
         # INT8 matmul → INT32 acc, then cast to FP32 and apply per-block scaling
         # Use explicit int32 accumulator to ensure int8 × int8 → int32 accumulation
         dot_prod = tl.dot(a, b, out_dtype=tl.int32)  # int8 × int8 → int32
-        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s[None, :]
+        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
         a_s_ptrs += 1
-        b_s_ptrs += 1
     c = accumulator.to(c_ptr.dtype.element_ty)
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -424,7 +427,10 @@ def int8_gemm_addmm_kernel(
     a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
     b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
     a_s_ptrs = a_s_ptr + offs_m * k
-    b_s_ptrs = b_s_ptr + (offs_n // BLOCK_SIZE_K) * k
+    
+    # Weight scale indexing: b_s has shape (N//BLOCK_SIZE_K, K//BLOCK_SIZE_K)
+    # For this N tile (pid_n), we need scales[pid_n, :] across K iterations
+    b_s_base = b_s_ptr + pid_n * k
 
     # Accumulate matmul result
     # Create accumulators outside the loop for better performance
@@ -435,15 +441,15 @@ def int8_gemm_addmm_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - i * BLOCK_SIZE_K, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - i * BLOCK_SIZE_K, other=0)
         a_s = tl.load(a_s_ptrs)
-        b_s = tl.load(b_s_ptrs)
+        # Load single scalar weight scale for this (N block, K block) pair
+        b_s = tl.load(b_s_base + i)
         # INT8 matmul → INT32 acc, then cast to FP32 and apply per-block scaling
         # Use explicit int32 accumulator to ensure int8 × int8 → int32 accumulation
         dot_prod = tl.dot(a, b, out_dtype=tl.int32)  # int8 × int8 → int32
-        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s[None, :]
+        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
         a_s_ptrs += 1
-        b_s_ptrs += 1
     
     # Add bias if provided (fused operation)
     if HAS_BIAS:
@@ -659,7 +665,10 @@ def int8_gemm_quant_kernel(
     a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
     b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
     a_s_ptrs = a_s_ptr + offs_m * k
-    b_s_ptrs = b_s_ptr + (offs_n // BLOCK_SIZE_K) * k
+    
+    # Weight scale indexing: b_s has shape (N//BLOCK_SIZE_K, K//BLOCK_SIZE_K)
+    # For this N tile (pid_n), we need scales[pid_n, :] across K iterations
+    b_s_base = b_s_ptr + pid_n * k
 
     # Accumulate matmul result
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -667,13 +676,13 @@ def int8_gemm_quant_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - i * BLOCK_SIZE_K, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - i * BLOCK_SIZE_K, other=0)
         a_s = tl.load(a_s_ptrs)
-        b_s = tl.load(b_s_ptrs)
+        # Load single scalar weight scale for this (N block, K block) pair
+        b_s = tl.load(b_s_base + i)
         dot_prod = tl.dot(a, b, out_dtype=tl.int32)
-        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s[None, :]
+        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
         a_s_ptrs += 1
-        b_s_ptrs += 1
     
     # Quantize in activation format: per-row, block-wise at out_block_size granularity
     # Reshape accumulator to separate blocks: (BLOCK_SIZE_M, BLOCK_SIZE_N) -> (BLOCK_SIZE_M, NUM_BLOCKS, out_block_size)
@@ -769,7 +778,10 @@ def int8_gemm_addmm_quant_kernel(
     a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
     b_ptrs = b_ptr + offs_n[None, :] * K + offs_k[:, None]
     a_s_ptrs = a_s_ptr + offs_m * k
-    b_s_ptrs = b_s_ptr + (offs_n // BLOCK_SIZE_K) * k
+    
+    # Weight scale indexing: b_s has shape (N//BLOCK_SIZE_K, K//BLOCK_SIZE_K)
+    # For this N tile (pid_n), we need scales[pid_n, :] across K iterations
+    b_s_base = b_s_ptr + pid_n * k
 
     # Accumulate matmul result
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -777,13 +789,13 @@ def int8_gemm_addmm_quant_kernel(
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - i * BLOCK_SIZE_K, other=0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - i * BLOCK_SIZE_K, other=0)
         a_s = tl.load(a_s_ptrs)
-        b_s = tl.load(b_s_ptrs)
+        # Load single scalar weight scale for this (N block, K block) pair
+        b_s = tl.load(b_s_base + i)
         dot_prod = tl.dot(a, b, out_dtype=tl.int32)
-        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s[None, :]
+        accumulator += dot_prod.to(tl.float32) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
         a_s_ptrs += 1
-        b_s_ptrs += 1
     
     # Add bias if provided
     if HAS_BIAS:
