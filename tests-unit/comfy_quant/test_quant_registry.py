@@ -470,13 +470,14 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         weight_reshaped = weight.reshape(M // block_size, block_size, N // block_size, block_size)
         weight_blocks = weight_reshaped.permute(0, 2, 1, 3)  # (M//bs, N//bs, bs, bs)
         
-        # Calculate scale per block: max absolute value
-        scale_manual = weight_blocks.abs().amax(dim=(2, 3), keepdim=False)  # (M//bs, N//bs)
-        scale_manual = torch.clamp(scale_manual, min=1e-6)
+        # Calculate scale per block: amax / 127.0
+        amax = weight_blocks.abs().amax(dim=(2, 3), keepdim=False)  # (M//bs, N//bs)
+        scale_manual = amax / 127.0
+        scale_manual = torch.maximum(scale_manual, torch.tensor(1e-8, device=device, dtype=weight.dtype))
         
-        # Quantize: scale and clamp to int8 range
+        # Quantize: divide by scale and clamp to [-127, 127]
         weight_blocks_scaled = weight_blocks / scale_manual.unsqueeze(-1).unsqueeze(-1)
-        int8_manual = torch.clamp(torch.round(weight_blocks_scaled * 127.0), -128, 127).to(torch.int8)
+        int8_manual = torch.clamp(weight_blocks_scaled, -127.0, 127.0).to(torch.int8)
         int8_manual = int8_manual.permute(0, 2, 1, 3).reshape(M, N)
         
         # Use BlockWiseINT8Layout.quantize
@@ -517,13 +518,14 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         # Reshape to expose blocks in last dimension
         activation_reshaped = activation.reshape(*batch_dims, K // block_size, block_size)
         
-        # Calculate scale per block (last dim)
-        scale_manual = activation_reshaped.abs().amax(dim=-1, keepdim=False)  # (*batch_dims, K//block_size)
-        scale_manual = torch.clamp(scale_manual, min=1e-6)
+        # Calculate scale per block: amax / 127.0
+        amax = activation_reshaped.abs().amax(dim=-1, keepdim=False)  # (*batch_dims, K//block_size)
+        scale_manual = amax / 127.0
+        scale_manual = torch.maximum(scale_manual, torch.tensor(1e-8, device=device, dtype=activation.dtype))
         
-        # Quantize
+        # Quantize: divide by scale and clamp to [-127, 127]
         activation_scaled = activation_reshaped / scale_manual.unsqueeze(-1)
-        int8_manual = torch.clamp(torch.round(activation_scaled * 127.0), -128, 127).to(torch.int8)
+        int8_manual = torch.clamp(activation_scaled, -127.0, 127.0).to(torch.int8)
         int8_manual = int8_manual.reshape(orig_shape)
         
         # Use BlockWiseINT8Layout.quantize
@@ -565,14 +567,14 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         # Manual dequantization for weight
         scale = layout_params['scale']  # (M//bs, N//bs)
         int8_data = qdata  # (M, N)
+        orig_dtype = layout_params['orig_dtype']
         
         # Reshape to blocks
         int8_reshaped = int8_data.reshape(M // block_size, block_size, N // block_size, block_size)
         int8_blocks = int8_reshaped.permute(0, 2, 1, 3)  # (M//bs, N//bs, bs, bs)
         
-        # Dequantize
-        fp_blocks = int8_blocks.to(torch.float32) / 127.0
-        fp_blocks = fp_blocks * scale.unsqueeze(-1).unsqueeze(-1)
+        # Dequantize: int8 * scale (no division by 127)
+        fp_blocks = int8_blocks.to(orig_dtype) * scale.unsqueeze(-1).unsqueeze(-1)
         dequant_manual = fp_blocks.permute(0, 2, 1, 3).reshape(M, N)
         
         # Use BlockWiseINT8Layout.dequantize
@@ -597,11 +599,12 @@ class TestBlockWiseINT8Precision(unittest.TestCase):
         # Manual dequantization for activation
         scale_act = layout_params_act['scale']  # (batch_size, seq_len, K//bs)
         int8_data_act = qdata_act  # (batch_size, seq_len, K)
+        orig_dtype_act = layout_params_act['orig_dtype']
         
         # Reshape
         int8_reshaped_act = int8_data_act.reshape(batch_size, seq_len, K // block_size, block_size)
-        fp_blocks_act = int8_reshaped_act.to(torch.float32) / 127.0
-        fp_blocks_act = fp_blocks_act * scale_act.unsqueeze(-1)
+        # Dequantize: int8 * scale (no division by 127)
+        fp_blocks_act = int8_reshaped_act.to(orig_dtype_act) * scale_act.unsqueeze(-1)
         dequant_manual_act = fp_blocks_act.reshape(batch_size, seq_len, K)
         
         # Use BlockWiseINT8Layout.dequantize
